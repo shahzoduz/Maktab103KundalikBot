@@ -24,4 +24,5 @@ jobs:
       - name: Start bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
         run: python bot.py

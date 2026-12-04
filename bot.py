@@ -1,6 +1,5 @@
 import logging
 import os
-import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ log = logging.getLogger("103-library")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 SCHOOL_NAME = os.getenv("SCHOOL_NAME", "103-maktab").strip()
 DB_PATH = Path(os.getenv("DATABASE_PATH", "data/library.sqlite3"))
+FORTY_CHARS = 42
 
 
 def parse_ids(value: str) -> set[int]:
@@ -85,13 +85,19 @@ def init_db() -> None:
 
 def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📘 Darsliklar", callback_data="cat:textbooks"),
-         InlineKeyboardButton("📚 Badiiy adabiyot", callback_data="cat:fiction")],
-        [InlineKeyboardButton("🧸 Bolalar adabiyoti", callback_data="cat:children"),
-         InlineKeyboardButton("📝 Metodik qo‘llanmalar", callback_data="cat:method")],
+        [
+            InlineKeyboardButton("📘 Darsliklar", callback_data="cat:textbooks"),
+            InlineKeyboardButton("📚 Badiiy adabiyot", callback_data="cat:fiction"),
+        ],
+        [
+            InlineKeyboardButton("🧸 Bolalar adabiyoti", callback_data="cat:children"),
+            InlineKeyboardButton("📝 Metodik qo‘llanmalar", callback_data="cat:method"),
+        ],
         [InlineKeyboardButton("📖 Boshqa kitoblar", callback_data="cat:other")],
-        [InlineKeyboardButton("🔎 Kitob qidirish", callback_data="search_help"),
-         InlineKeyboardButton("ℹ️ Yordam", callback_data="help")],
+        [
+            InlineKeyboardButton("🔎 Kitob qidirish", callback_data="search_help"),
+            InlineKeyboardButton("ℹ️ Yordam", callback_data="help"),
+        ],
     ])
 
 
@@ -111,6 +117,10 @@ def home_text() -> str:
     )
 
 
+def is_staff(user_id: int) -> bool:
+    return user_id in STAFF_IDS
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     name = user.first_name if user else "foydalanuvchi"
@@ -118,7 +128,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Assalomu alaykum, {name}!\n\n{home_text()}",
         reply_markup=main_keyboard(),
     )
-    if user and user.id in STAFF_IDS:
+    if user and is_staff(user.id):
         await update.effective_message.reply_text(
             "🔐 Xodimlar boshqaruv paneli:", reply_markup=staff_keyboard()
         )
@@ -144,11 +154,10 @@ async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("awaiting_book_pdf", None)
-    await update.effective_message.reply_text("Amal bekor qilindi.", reply_markup=main_keyboard())
-
-
-def is_staff(user_id: int) -> bool:
-    return user_id in STAFF_IDS
+    context.user_data.pop("awaiting_search_query", None)
+    await update.effective_message.reply_text(
+        "Amal bekor qilindi.", reply_markup=main_keyboard()
+    )
 
 
 async def addbook_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -180,8 +189,11 @@ def parse_caption(caption: str) -> dict[str, str]:
     title = fields.get("nomi") or fields.get("title") or ""
     author = fields.get("muallif") or fields.get("author") or ""
     category = (
-        fields.get("bo‘lim") or fields.get("bo'lim") or fields.get("bolim")
-        or fields.get("category") or "other"
+        fields.get("bo‘lim")
+        or fields.get("bo'lim")
+        or fields.get("bolim")
+        or fields.get("category")
+        or "other"
     ).strip().lower()
     grade = fields.get("sinf") or fields.get("grade") or ""
     return {"title": title, "author": author, "category": category, "grade": grade}
@@ -190,7 +202,9 @@ def parse_caption(caption: str) -> dict[str, str]:
 async def receive_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
-    doc = message.document
+    doc = message.document if message else None
+    if not doc:
+        return
     if not user or not is_staff(user.id) or not context.user_data.get("awaiting_book_pdf"):
         await message.reply_text(
             "PDF qo‘shish uchun ruxsatli xodim /addbook buyrug‘ini yuborishi kerak."
@@ -206,7 +220,9 @@ async def receive_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     info = parse_caption(message.caption or "")
     if not info["title"]:
-        await message.reply_text("Kitob nomi kiritilmagan. Izohda Nomi: ... deb yozib qayta yuboring.")
+        await message.reply_text(
+            "Kitob nomi kiritilmagan. Izohda Nomi: ... deb yozib qayta yuboring."
+        )
         return
     if info["category"] not in CATEGORIES:
         await message.reply_text(
@@ -218,8 +234,15 @@ async def receive_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         cur = con.execute(
             "INSERT INTO books(title, author, category, grade, file_id, file_name, added_by) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (info["title"], info["author"], info["category"], info["grade"],
-             doc.file_id, file_name, user.id),
+            (
+                info["title"],
+                info["author"],
+                info["category"],
+                info["grade"],
+                doc.file_id,
+                file_name,
+                user.id,
+            ),
         )
         book_id = cur.lastrowid
     context.user_data["awaiting_book_pdf"] = False
@@ -242,19 +265,22 @@ async def show_category(query: Any, category: str) -> None:
     if not rows:
         await query.edit_message_text(
             f"{label}\n\nHozircha bu bo‘limga kitob joylanmagan.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Bosh menyu", callback_data="home")]]),
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⬅️ Bosh menyu", callback_data="home")]]
+            ),
         )
         return
     buttons = []
     for row in rows:
-        title = row["title"][: forty_chars]
+        title = row["title"][:FORTY_CHARS]
         suffix = f" ({row['grade']})" if row["grade"] else ""
-        buttons.append([InlineKeyboardButton("📄 " + title + suffix, callback_data=f"book:{row['id']}")])
+        buttons.append(
+            [InlineKeyboardButton("📄 " + title + suffix, callback_data=f"book:{row['id']}")]
+        )
     buttons.append([InlineKeyboardButton("⬅️ Bosh menyu", callback_data="home")])
-    await query.edit_message_text(f"{label}\n\nKitobni tanlang:", reply_markup=InlineKeyboardMarkup(buttons))
-
-
-forty_chars = 42
+    await query.edit_message_text(
+        f"{label}\n\nKitobni tanlang:", reply_markup=InlineKeyboardMarkup(buttons)
+    )
 
 
 async def send_book(query: Any, book_id: int) -> None:
@@ -276,10 +302,10 @@ async def send_book(query: Any, book_id: int) -> None:
         )
 
 
-async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    term = " ".join(context.args).strip()
+async def run_search(message: Any, term: str) -> None:
+    term = term.strip()
     if len(term) < 2:
-        await update.effective_message.reply_text("Qidirish uchun: /search kitob nomi")
+        await message.reply_text("Kamida 2 ta harf kiriting. Masalan: /search tarix")
         return
     like = f"%{term}%"
     with db_connect() as con:
@@ -289,15 +315,30 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             (like, like),
         ).fetchall()
     if not rows:
-        await update.effective_message.reply_text("Bu so‘rov bo‘yicha kitob topilmadi.")
+        await message.reply_text("Bu so‘rov bo‘yicha kitob topilmadi.")
         return
     buttons = []
     for row in rows:
-        title = row["title"][:forty_chars]
+        title = row["title"][:FORTY_CHARS]
         if row["grade"]:
             title += f" ({row['grade']})"
-        buttons.append([InlineKeyboardButton("📄 " + title, callback_data=f"book:{row['id']}")])
-    await update.effective_message.reply_text("🔎 Qidiruv natijalari:", reply_markup=InlineKeyboardMarkup(buttons))
+        buttons.append(
+            [InlineKeyboardButton("📄 " + title, callback_data=f"book:{row['id']}")]
+        )
+    await message.reply_text(
+        "🔎 Qidiruv natijalari:", reply_markup=InlineKeyboardMarkup(buttons)
+    )
+
+
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    term = " ".join(context.args).strip()
+    await run_search(update.effective_message, term)
+
+
+async def text_search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.get("awaiting_search_query"):
+        context.user_data["awaiting_search_query"] = False
+        await run_search(update.effective_message, update.effective_message.text or "")
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -308,14 +349,20 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     with db_connect() as con:
         total = con.execute("SELECT COUNT(*) FROM books").fetchone()[0]
         downloads = con.execute("SELECT COUNT(*) FROM downloads").fetchone()[0]
-        counts = con.execute("SELECT category, COUNT(*) AS n FROM books GROUP BY category").fetchall()
+        counts = con.execute(
+            "SELECT category, COUNT(*) AS n FROM books GROUP BY category"
+        ).fetchall()
     lines = [f"📊 Jami kitoblar: {total}", f"⬇️ Yuklab olishlar: {downloads}"]
-    lines.extend(f"{CATEGORIES.get(row['category'], row['category'])}: {row['n']}" for row in counts)
+    lines.extend(
+        f"{CATEGORIES.get(row['category'], row['category'])}: {row['n']}" for row in counts
+    )
     await update.effective_message.reply_text("\n".join(lines))
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    if not query:
+        return
     await query.answer()
     data = query.data or ""
     if data == "home":
@@ -333,7 +380,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             reply_markup=main_keyboard(),
         )
     elif data == "search_help":
-        await query.message.reply_text("Kitob qidirish uchun quyidagicha yozing:\n/search Alisher Navoiy")
+        context.user_data["awaiting_search_query"] = True
+        await query.message.reply_text(
+            "Qidirmoqchi bo‘lgan kitob nomi yoki muallifini yozing (yoki /search kitob nomi):"
+        )
     elif data == "add_help":
         await addbook_help(update, context)
     elif data == "stats":
@@ -361,6 +411,7 @@ def main() -> None:
     app.add_handler(CommandHandler("search", search_command))
     app.add_handler(CommandHandler("stats", stats))
     app.add_handler(MessageHandler(filters.Document.ALL, receive_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_search_handler))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_error_handler(error_handler)
     log.info("%s elektron kutubxonasi ishga tushdi", SCHOOL_NAME)
